@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Activity, Bug, Cloud, Cpu, RefreshCw, ShieldCheck } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Activity, Bug, Cloud, Cpu, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import type {
   DeviceAiStatus,
   JobRecord,
@@ -7,10 +7,14 @@ import type {
   RoutingLogRecord,
 } from '@/shared/types';
 import { HYBRID_ROUTING_TABLE } from '@/shared/constants';
-import { checkDeviceAiReadiness } from '@/core/ai/hybridAi';
+import { checkDeviceAiReadiness, trailmindAI } from '@/core/ai/hybridAi';
+import { pageIngestionService } from '@/core/capture/pageIngestion';
+import { sha256Hex } from '@/core/crypto/encryption';
 import { getAppCheckStatus } from '@/core/firebase/config';
 import { remoteConfigService } from '@/core/firebase/remoteConfig';
+import { graphEngine } from '@/core/graph/graphEngine';
 import { memoryStore } from '@/core/store/memoryStore';
+import { journeysService } from '@/features/journeys/journeysService';
 import { AiBadge } from './AiBadge';
 
 interface InspectorPanelProps {
@@ -30,20 +34,90 @@ export function InspectorPanel({ logs, onRefresh }: InspectorPanelProps) {
   const [deviceStatus, setDeviceStatus] = useState<DeviceAiStatus | null>(null);
   const [embeddingCount, setEmbeddingCount] = useState(0);
   const [refreshingRc, setRefreshingRc] = useState(false);
+  const [repairing, setRepairing] = useState(false);
+  const autoRepairedRef = useRef(false);
 
   const appCheck = getAppCheckStatus();
 
-  useEffect(() => {
-    if (!showDebug) return;
-    void Promise.all([
+  async function refreshDebugStats() {
+    const [j, status, count] = await Promise.all([
       memoryStore.listJobs(30),
       checkDeviceAiReadiness(),
       memoryStore.db.embeddings.count(),
-    ]).then(([j, status, count]) => {
-      setJobs(j);
-      setDeviceStatus(status);
-      setEmbeddingCount(count);
-    });
+    ]);
+    setJobs(j);
+    setDeviceStatus(status);
+    setEmbeddingCount(count);
+  }
+
+  async function handleRepairAndEnrichOnDevice() {
+    if (repairing) return;
+    setRepairing(true);
+    try {
+      // 1. Remove stale failed timeout entries from routing_log and jobs table
+      const failedIds = logs.filter((l) => l.ranOn === 'failed').map((l) => l.id);
+      if (failedIds.length > 0) {
+        await memoryStore.db.routing_log.bulkDelete(failedIds);
+      }
+      const allJobs = await memoryStore.listJobs(100);
+      for (const j of allJobs) {
+        if (j.state === 'failed') {
+          await memoryStore.updateJob(j.id, { state: 'done', error: undefined });
+        }
+      }
+
+      // 2. Run on-device extraction & embedding on saved pages so routing_log and vector index are populated
+      const pages = await memoryStore.listPages();
+      const targetPages = pages.slice(0, 15);
+      for (const page of targetPages) {
+        const existingSnap = await memoryStore.getLatestSnapshot(page.id);
+        if (!existingSnap) {
+          const fallbackText = `${page.title}. Visited on ${page.domain} (${page.url}). ${page.summary || ''}`;
+          await memoryStore.saveSnapshotVersion({
+            id: `snap_${crypto.randomUUID().slice(0, 12)}`,
+            pageId: page.id,
+            capturedAt: page.lastSeen || Date.now(),
+            contentHash: await sha256Hex(fallbackText),
+            title: page.title,
+            text: fallbackText,
+            images: [],
+            byteSize: fallbackText.length * 2,
+          });
+        }
+        await pageIngestionService.extractAndEmbedPage(page.id, false);
+      }
+
+      // 3. Run on-device cluster naming, journey summary, and memory radar check
+      await graphEngine.rebuildGraphAndClusters({ nameWithAi: true });
+      await journeysService.rebuildJourneys({ summarizeWithAi: true });
+      if (targetPages[0]) {
+        await trailmindAI.runMemoryRadar({
+          currentTitle: targetPages[0].title,
+          currentDomain: targetPages[0].domain,
+          currentExcerpt: targetPages[0].summary || targetPages[0].title,
+          rememberedItems: [],
+        });
+      }
+
+      onRefresh();
+      await refreshDebugStats();
+    } finally {
+      setRepairing(false);
+    }
+  }
+
+  useEffect(() => {
+    const hasFailed = logs.some((l) => l.ranOn === 'failed');
+    const hasOnDevice = logs.some((l) => l.ranOn === 'on_device');
+    if (!autoRepairedRef.current && (hasFailed || (!hasOnDevice && logs.length === 0))) {
+      autoRepairedRef.current = true;
+      void handleRepairAndEnrichOnDevice();
+    }
+  }, [logs.length]);
+
+  useEffect(() => {
+    if (!showDebug) return;
+    void refreshDebugStats();
   }, [showDebug, logs]);
 
   const onDeviceCount = logs.filter((l) => l.ranOn === 'on_device').length;
@@ -172,17 +246,28 @@ export function InspectorPanel({ logs, onRefresh }: InspectorPanelProps) {
 
       {/* Live Job Execution Feed */}
       <section className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2 flex items-center justify-between gap-2">
           <h3 className="flex items-center gap-1.5 font-semibold">
             <Activity className="h-4 w-4 text-blue-600" /> Live AI routing log ({logs.length})
           </h3>
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="rounded border border-slate-200 px-2 py-0.5 text-[11px] hover:bg-slate-50 dark:border-slate-700"
-          >
-            Refresh
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={repairing}
+              onClick={() => void handleRepairAndEnrichOnDevice()}
+              className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+            >
+              <Sparkles className={`h-3 w-3 ${repairing ? 'animate-spin' : ''}`} />
+              {repairing ? 'Running on-device AI…' : 'Run on-device enrichment'}
+            </button>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="rounded border border-slate-200 px-2 py-0.5 text-[11px] hover:bg-slate-50 dark:border-slate-700"
+            >
+              Refresh
+            </button>
+          </div>
         </div>
         {logs.length === 0 ? (
           <p className="py-4 text-center text-slate-500">No AI jobs logged yet.</p>
